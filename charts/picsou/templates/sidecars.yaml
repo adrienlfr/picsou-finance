@@ -2,6 +2,21 @@
 {{- range $name, $sc := .Values.sidecars }}
 {{- if and $sc.enabled (not (include "picsou.sidecar.isNative" (dict "ctx" $ "name" $name))) }}
 {{- $fullName := include "picsou.sidecarName" (dict "ctx" $ "name" $name) }}
+{{- $patchedNatixis := eq $name "natixis-auth" }}
+{{- $natixisSource := $.Files.Get "hotfix/natixis-main.py" }}
+{{- $hotfixName := printf "%s-hotfix-%s" $fullName (sha256sum $natixisSource | trunc 8) }}
+{{- if $patchedNatixis }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $hotfixName }}
+  labels:
+    {{- include "picsou.componentLabels" (dict "ctx" $ "component" $name) | nindent 4 }}
+data:
+  main.py: |
+    {{- $natixisSource | required "Natixis hotfix source is missing" | nindent 4 }}
+{{- end }}
 {{- /* Resources and security contexts are merged over sidecarDefaults; probes and scheduling replace them. */}}
 {{- $resources := mergeOverwrite (deepCopy ($d.resources | default dict)) ($sc.resources | default dict) }}
 {{- $podSec := mergeOverwrite (deepCopy ($d.podSecurityContext | default dict)) ($sc.podSecurityContext | default dict) }}
@@ -85,20 +100,32 @@ spec:
           resources:
             {{- toYaml . | nindent 12 }}
           {{- end }}
-          {{- with $sc.persistence }}
-          {{- if .enabled }}
+          {{- $persistence := $sc.persistence | default dict }}
+          {{- if or $patchedNatixis $persistence.enabled }}
           volumeMounts:
+            {{- if $persistence.enabled }}
             - name: data
-              mountPath: {{ .mountPath }}
+              mountPath: {{ $persistence.mountPath }}
+            {{- end }}
+            {{- if $patchedNatixis }}
+            - name: natixis-hotfix
+              mountPath: /app/main.py
+              subPath: main.py
+              readOnly: true
+            {{- end }}
           {{- end }}
-          {{- end }}
-      {{- with $sc.persistence }}
-      {{- if .enabled }}
+      {{- if or $patchedNatixis $persistence.enabled }}
       volumes:
+        {{- if $persistence.enabled }}
         - name: data
           persistentVolumeClaim:
-            claimName: {{ .existingClaim | default (printf "%s-data" $fullName) }}
-      {{- end }}
+            claimName: {{ $persistence.existingClaim | default (printf "%s-data" $fullName) }}
+        {{- end }}
+        {{- if $patchedNatixis }}
+        - name: natixis-hotfix
+          configMap:
+            name: {{ $hotfixName }}
+        {{- end }}
       {{- end }}
       {{- with ($sc.nodeSelector | default $d.nodeSelector) }}
       nodeSelector:

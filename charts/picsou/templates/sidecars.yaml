@@ -1,11 +1,13 @@
 {{- $d := .Values.sidecarDefaults }}
+{{- $hotfixes := dict "natixis-auth" "hotfix/natixis-main.py" "bourso-auth" "hotfix/bourso-main.py" }}
 {{- range $name, $sc := .Values.sidecars }}
 {{- if and $sc.enabled (not (include "picsou.sidecar.isNative" (dict "ctx" $ "name" $name))) }}
 {{- $fullName := include "picsou.sidecarName" (dict "ctx" $ "name" $name) }}
-{{- $patchedNatixis := eq $name "natixis-auth" }}
-{{- $natixisSource := $.Files.Get "hotfix/natixis-main.py" }}
-{{- $hotfixName := printf "%s-hotfix-%s" $fullName (sha256sum $natixisSource | trunc 8) }}
-{{- if $patchedNatixis }}
+{{- $hotfixPath := get $hotfixes $name }}
+{{- $hotfixSource := $.Files.Get $hotfixPath }}
+{{- $hotfixName := printf "%s-hotfix-%s" $fullName (sha256sum $hotfixSource | trunc 8) }}
+{{- $hotfixVolume := printf "%s-hotfix" (trimSuffix "-auth" $name) }}
+{{- if $hotfixPath }}
 ---
 apiVersion: v1
 kind: ConfigMap
@@ -15,7 +17,7 @@ metadata:
     {{- include "picsou.componentLabels" (dict "ctx" $ "component" $name) | nindent 4 }}
 data:
   main.py: |
-    {{- $natixisSource | required "Natixis hotfix source is missing" | nindent 4 }}
+    {{- $hotfixSource | required (printf "%s hotfix source is missing" $name) | nindent 4 }}
 {{- end }}
 {{- /* Resources and security contexts are merged over sidecarDefaults; probes and scheduling replace them. */}}
 {{- $resources := mergeOverwrite (deepCopy ($d.resources | default dict)) ($sc.resources | default dict) }}
@@ -101,28 +103,28 @@ spec:
             {{- toYaml . | nindent 12 }}
           {{- end }}
           {{- $persistence := $sc.persistence | default dict }}
-          {{- if or $patchedNatixis $persistence.enabled }}
+          {{- if or $hotfixPath $persistence.enabled }}
           volumeMounts:
             {{- if $persistence.enabled }}
             - name: data
               mountPath: {{ $persistence.mountPath }}
             {{- end }}
-            {{- if $patchedNatixis }}
-            - name: natixis-hotfix
+            {{- if $hotfixPath }}
+            - name: {{ $hotfixVolume }}
               mountPath: /app/main.py
               subPath: main.py
               readOnly: true
             {{- end }}
           {{- end }}
-      {{- if or $patchedNatixis $persistence.enabled }}
+      {{- if or $hotfixPath $persistence.enabled }}
       volumes:
         {{- if $persistence.enabled }}
         - name: data
           persistentVolumeClaim:
             claimName: {{ $persistence.existingClaim | default (printf "%s-data" $fullName) }}
         {{- end }}
-        {{- if $patchedNatixis }}
-        - name: natixis-hotfix
+        {{- if $hotfixPath }}
+        - name: {{ $hotfixVolume }}
           configMap:
             name: {{ $hotfixName }}
         {{- end }}

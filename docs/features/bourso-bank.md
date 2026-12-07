@@ -177,6 +177,13 @@ to execute. That keeps this sidecar a tenth the size of the Playwright ones.
 5. `GET /` — `href="/se-deconnecter"` means signed in, `/securisation` means a
    second factor.
 
+The 1.3.10 Helm trial mounts the Python fix proposed in
+[#856](https://github.com/Cloeille/picsou-finance/pull/856). The connector checks
+the final URL after login and starts app validation when it lands on
+`/securisation`. A stored session that lands there or gets redirected there
+when fetching the account list returns `SESSION_EXPIRED` so Picsou can prompt
+the user to reconnect.
+
 #### The second factor is app-push only
 
 `GET /securisation/validation` must carry `brs-otp-webtoapp`. The sidecar reads

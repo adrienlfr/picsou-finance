@@ -184,6 +184,10 @@ the final URL after login and starts app validation when it lands on
 when fetching the account list returns `SESSION_EXPIRED` so Picsou can prompt
 the user to reconnect.
 
+When the trial receives an unrecognized validation page, it logs the HTTP
+status and fixed indicators for redirects, a challenge payload, and the bank's
+refusal message.
+
 #### The second factor is app-push only
 
 `GET /securisation/validation` must carry `brs-otp-webtoapp`. The sidecar reads

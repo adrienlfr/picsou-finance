@@ -1,0 +1,1 @@
+- **Natixis Interépargne (Python connector).** Picsou retries a rejected balance read once after refreshing, keeps an unchanged refresh token when Natixis omits it, and no longer treats unrelated OAuth errors as expired sessions.

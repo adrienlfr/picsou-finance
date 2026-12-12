@@ -127,7 +127,7 @@ spending. The rows stay visible on the account page and in exports.
 
 ## Gotchas / Pitfalls
 
-- **The refresh token's lifetime is unknown.** When Natixis refuses it, the result
+- **The refresh token's lifetime is unknown.** When Natixis reports `invalid_grant`, the result
   is `SESSION_EXPIRED`: the session becomes inactive, the daily job reports
   `NEEDS_REAUTH`, and the saver reconnects from the Natixis tab with a new code.
 - **The session state is replaced after every successful `/positions`**, even when
@@ -177,8 +177,16 @@ spending. The rows stay visible on the account page and in exports.
   `processId` until the 10-minute TTL runs out.
 - **A missing fund detail** only leaves the line's `fundCode` empty and never blocks
   a sync, whatever the reason, a 401 included. The operations history is treated the
-  same way. Elsewhere, only a 401 on the API or a
-  refused refresh grant means `SESSION_EXPIRED`. A 403 is `UPSTREAM_FORMAT_CHANGED`,
+  same way. For the Python connector and its Helm overlay, a 401 on savings or
+  products restarts the full read once within the existing deadline, using the
+  latest refresh token. A second 401 ends the session. A failed token exchange
+  is never replayed. A refresh response with status 400 or 401 ends the session
+  only for OAuth `invalid_grant`. Temporary OAuth service errors return
+  `UPSTREAM_UNAVAILABLE`, other unexpected responses return `UPSTREAM_FORMAT_CHANGED`.
+  Neither disables sync. When a successful refresh omits the replacement token
+  the old one is retained (RFC 6749 §6). An empty token is an error. Initial
+  login still requires both tokens. The native Rust connector keeps its original
+  first-401 and rejected-grant behavior. A 403 is `UPSTREAM_FORMAT_CHANGED`,
   so a missing scope never forces the saver to type a new code. A refused
   authorization code during login is `AUTH_ATTEMPT_EXPIRED`.
 - **A rotated refresh token is lost if the read then fails.** The `{"detail"}` error

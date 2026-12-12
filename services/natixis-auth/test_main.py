@@ -80,6 +80,8 @@ class FakeNatixis:
         self.transactions = copy.deepcopy(TRANSACTIONS)
         self.investment_demand = copy.deepcopy(INVESTMENT_DEMAND)
         self.returned_refresh_token = REFRESH_TOKEN
+        self.omit_refresh_token = False
+        self.refreshes = []
         self.oauth_state = None
         self.idp_override = None
         self.expected_company_number = None
@@ -119,14 +121,18 @@ class FakeNatixis:
                 if digest != self.code_challenge or form.get("redirect_uri") != [self.redirect_uris[-1]]:
                     return httpx.Response(400, json={"error": "invalid_grant"})
                 self.exchanged_verifier = verifier
+            elif form["grant_type"] == ["refresh_token"]:
+                self.refreshes.append(form["refresh_token"][0])
             if self.token_status != 200:
                 return httpx.Response(self.token_status, json={"error": "invalid_grant"})
-            return httpx.Response(200, json={
+            tokens = {
                 "access_token": ACCESS_TOKEN,
-                "refresh_token": self.returned_refresh_token,
                 "token_type": "Bearer",
                 "expires_in": 1800,
-            })
+            }
+            if not self.omit_refresh_token:
+                tokens["refresh_token"] = self.returned_refresh_token
+            return httpx.Response(200, json=tokens)
         if url.hostname == "nie.api.natixis.com":
             return self.api(url.path)
         return httpx.Response(404)
@@ -584,6 +590,10 @@ class ErrorCodeTest(SidecarTestCase):
         self.assertDetail(self.post("/complete", {"processId": process_id, "code": CODE}), 410,
                           "AUTH_ATTEMPT_EXPIRED")
 
+    def test_new_login_still_requires_a_refresh_token(self):
+        self.fake.omit_refresh_token = True
+        self.assertDetail(self.login(), 502, "UPSTREAM_FORMAT_CHANGED")
+
     def test_non_object_json_is_format_changed(self):
         session = self.login().json()["sessionState"]
         self.fake.savings = ["not", "an", "object"]
@@ -656,6 +666,103 @@ class ErrorCodeTest(SidecarTestCase):
         session = self.login().json()["sessionState"]
         with mock.patch.object(self.main, "collect_plans", side_effect=RuntimeError("boom")):
             self.assertDetail(self.post("/positions", {"sessionState": session}), 500, "INTERNAL_ERROR")
+
+
+class RefreshTest(SidecarTestCase):
+    """A read can reject an access token while the grant is still valid."""
+
+    def setUp(self):
+        super().setUp()
+        self.payload = {"sessionState": self.login().json()["sessionState"]}
+        self.fake.requests.clear()
+        self.refreshes = self.fake.refreshes
+
+    def test_one_read_401_uses_the_rotated_token_and_restarts_the_snapshot(self):
+        original = self.fake.api
+        self.fake.returned_refresh_token = "rotation-1"
+
+        def reject_once(path):
+            if path.endswith("/products") and len(self.refreshes) == 1:
+                self.fake.returned_refresh_token = "rotation-2"
+                return httpx.Response(401)
+            return original(path)
+
+        self.fake.api = reject_once
+        response = self.post("/positions", self.payload)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self.refreshes, [REFRESH_TOKEN, "rotation-1"])
+        self.assertEqual(main.parse_session(response.json()["sessionState"])["refreshToken"], "rotation-2")
+        self.assertEqual(sum(p.endswith("/savings") for _, _, p in self.fake.requests), 2)
+
+    def test_read_401_stops_after_one_retry(self):
+        self.fake.api_status = 401
+        response = self.post("/positions", self.payload)
+        self.assertEqual((response.status_code, response.json()), (401, {"detail": "SESSION_EXPIRED"}))
+        self.assertEqual(self.refreshes, [REFRESH_TOKEN, REFRESH_TOKEN])
+
+    def test_denial_of_the_second_grant_stops_the_read(self):
+        def expire(path):
+            self.fake.token_status = 400
+            return httpx.Response(401)
+
+        self.fake.api = expire
+        self.fake.returned_refresh_token = "rotation-1"
+        response = self.post("/positions", self.payload)
+        self.assertEqual((response.status_code, response.json()), (401, {"detail": "SESSION_EXPIRED"}))
+        self.assertEqual(self.refreshes, [REFRESH_TOKEN, "rotation-1"])
+        self.assertEqual(sum(p.endswith("/savings") for _, _, p in self.fake.requests), 1)
+
+    def test_invalid_grant_is_final_without_a_retry(self):
+        for status in (400, 401):
+            with self.subTest(status=status):
+                self.refreshes.clear()
+                self.fake.token_status = status
+                response = self.post("/positions", self.payload)
+                self.assertEqual((response.status_code, response.json()), (401, {"detail": "SESSION_EXPIRED"}))
+                self.assertEqual(self.refreshes, [REFRESH_TOKEN])
+
+    def test_refresh_errors_do_not_invent_an_expiry_or_echo_untrusted_text(self):
+        for status, body, expected in (
+            (400, {"error": "temporarily_unavailable"}, "UPSTREAM_UNAVAILABLE"),
+            (401, {"error": "invalid_client"}, "UPSTREAM_FORMAT_CHANGED"),
+            (400, {"error": ACCESS_TOKEN, "error_description": REFRESH_TOKEN}, "UPSTREAM_FORMAT_CHANGED"),
+            (401, {"error": ["invalid_grant"]}, "UPSTREAM_FORMAT_CHANGED"),
+            (400, [], "UPSTREAM_FORMAT_CHANGED"),
+        ):
+            with self.subTest(status=status, expected=expected):
+                with mock.patch.object(self.fake, "handle", return_value=httpx.Response(status, json=body)) as call:
+                    with self.assertLogs("natixis-auth", "WARNING") as logs:
+                        response = self.post("/positions", self.payload)
+                    self.assertEqual((response.status_code, response.json()), (502, {"detail": expected}))
+                    call.assert_called_once()
+                    for sensitive in (ACCESS_TOKEN, REFRESH_TOKEN):
+                        self.assertNotIn(sensitive, str(logs.output))
+
+    def test_non_json_refresh_error_keeps_the_session(self):
+        with mock.patch.object(self.fake, "handle", return_value=httpx.Response(401, html="maintenance")):
+            response = self.post("/positions", self.payload)
+        self.assertEqual((response.status_code, response.json()), (502, {"detail": "UPSTREAM_FORMAT_CHANGED"}))
+
+    def test_a_refresh_can_omit_an_unchanged_token(self):
+        self.fake.omit_refresh_token = True
+        response = self.post("/positions", self.payload)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(main.parse_session(response.json()["sessionState"])["refreshToken"], REFRESH_TOKEN)
+
+    def test_explicit_empty_token_is_not_saved(self):
+        self.fake.returned_refresh_token = ""
+        response = self.post("/positions", self.payload)
+        self.assertEqual((response.status_code, response.json()), (502, {"detail": "UPSTREAM_FORMAT_CHANGED"}))
+
+    def test_optional_details_and_other_errors_never_retry(self):
+        self.fake.operations_status = self.fake.fund_status = 401
+        for status, expected in ((200, 200), (403, 502), (429, 429), (503, 502)):
+            with self.subTest(status=status):
+                self.refreshes.clear()
+                self.fake.api_status = status
+                response = self.post("/positions", self.payload)
+                self.assertEqual(response.status_code, expected)
+                self.assertEqual(self.refreshes, [REFRESH_TOKEN])
 
 
 class LogHygieneTest(SidecarTestCase):

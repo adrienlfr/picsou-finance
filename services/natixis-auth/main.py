@@ -538,22 +538,42 @@ async def _finish_login(client: httpx.AsyncClient, state: dict[str, Any]) -> dic
         "code": query["code"][0],
         "redirect_uri": redirect_uri,
         "code_verifier": state["verifier"],
-    }, refused="AUTH_ATTEMPT_EXPIRED")
+    })
     employee_id = await _employee_id(client, tokens["access_token"])
     return {"tokens": tokens, "employeeId": employee_id}
 
 
-async def _token(client: httpx.AsyncClient, grant: dict[str, str], refused: str = "SESSION_EXPIRED") -> dict[str, Any]:
+def _refresh_error(response: httpx.Response) -> NatixisError:
+    # OAuth 2.0 §5.2: invalid_client and invalid_request do not invalidate the
+    # saver's grant. Never echo an untrusted error code, description or body.
+    body = _json(response, "refresh")
+    reason = body.get("error") if isinstance(body, dict) else None
+    status = response.status_code
+    if reason == "invalid_grant":
+        return NatixisError(401, "SESSION_EXPIRED", f"token grant refused ({status}): invalid_grant")
+    if reason in ("temporarily_unavailable", "server_error"):
+        return NatixisError(502, "UPSTREAM_UNAVAILABLE", f"refresh service unavailable ({status})")
+    return NatixisError(502, "UPSTREAM_FORMAT_CHANGED", f"unexpected refresh response ({status})")
+
+
+async def _token(client: httpx.AsyncClient, grant: dict[str, str]) -> dict[str, Any]:
     response = await client.post(f"{OAUTH}/token", data={**grant, "client_id": CLIENT_ID},
                                  headers={"Accept": "application/json"})
     _upstream(response, "token")
     if response.status_code in (400, 401):
-        status = 401 if refused == "SESSION_EXPIRED" else 410
-        raise NatixisError(status, refused, f"token grant refused ({response.status_code})")
+        if grant["grant_type"] == "refresh_token":
+            raise _refresh_error(response)
+        raise NatixisError(410, "AUTH_ATTEMPT_EXPIRED", f"token grant refused ({response.status_code})")
     if response.status_code != 200:
         raise NatixisError(502, "UPSTREAM_FORMAT_CHANGED", f"token answered {response.status_code}")
     tokens = _json(response, "token")
-    if not isinstance(tokens.get("access_token"), str) or not isinstance(tokens.get("refresh_token"), str):
+    # OAuth 2.0 §6: a replacement refresh token is optional. Only an omitted
+    # field on a refresh may reuse the previous one, never an empty replacement.
+    if isinstance(tokens, dict) and grant["grant_type"] == "refresh_token":
+        tokens.setdefault("refresh_token", grant["refresh_token"])
+    if not isinstance(tokens, dict) or not all(
+        isinstance(tokens.get(key), str) and tokens[key].strip() for key in ("access_token", "refresh_token")
+    ):
         raise NatixisError(502, "UPSTREAM_FORMAT_CHANGED", "token answer lacks a token")
     return tokens
 
@@ -808,18 +828,29 @@ async def positions(req: PositionsRequest) -> dict:
     session = parse_session(req.sessionState)
     async with _new_client() as client:
         async with _errors("positions", POSITIONS_DEADLINE_SECONDS):
-            tokens = await _token(client, {"grant_type": "refresh_token", "refresh_token": session["refreshToken"]})
+            refresh = session["refreshToken"]
             try:
-                read = await collect_plans(client, tokens["access_token"], session["employeeId"])
+                for attempt in (1, 2):
+                    # A required read may reject just the access token. Restart
+                    # the snapshot once. Never replay a failed token exchange.
+                    tokens = await _token(client, {"grant_type": "refresh_token", "refresh_token": refresh})
+                    refresh = tokens["refresh_token"]
+                    try:
+                        read = await collect_plans(client, tokens["access_token"], session["employeeId"])
+                        break
+                    except NatixisError as exc:
+                        if attempt == 2 or exc.code != "SESSION_EXPIRED":
+                            raise
+                        log.warning("Natixis API answered 401 after refresh, renewing once")
             except Exception:
-                if tokens["refresh_token"] != session["refreshToken"]:
+                if refresh != session["refreshToken"]:
                     # The error contract carries no session state, so a rotated
                     # token is lost here and the next sync will need a new code.
                     log.warning("Natixis rotated the refresh token and the read failed: the session will need a new code")
                 raise
             # Natixis hands back the same refresh token today; storing whatever it
             # returns keeps the session alive if it ever starts rotating them.
-            state = serialize_session(tokens["refresh_token"], session["deviceId"], session["employeeId"])
+            state = serialize_session(refresh, session["deviceId"], session["employeeId"])
             operations = read["operations"]
             return {
                 "sessionState": state,
